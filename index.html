@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PERIPLUS — a survey of one small world</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%2379d2e6' stroke-width='2'/%3E%3Cpath d='M4 16h24M16 3.5c5 6 5 19 0 25M16 3.5c-5 6-5 19 0 25' fill='none' stroke='%2379d2e6' stroke-width='1.2' opacity='.65'/%3E%3C/svg%3E">
+<meta name="description" content="A small exploration game. Walk a procedurally generated moon; the chart fills in behind you.">
+
+<style>
+/* ══ reset ═══════════════════════════════════════════════════ */
+*, *::before, *::after { box-sizing: border-box; }
+* { margin: 0; }
+html, body { height: 100%; }
+body { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+canvas { display: block; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 1px solid var(--cyan); outline-offset: 3px; }
+:focus:not(:focus-visible) { outline: none; }
+</style>
+
+<style>
+/* ══ theme ═══════════════════════════════════════════════════
+   The chart is drawn in two inks. Cyan is the instrument — the
+   survey, the graticule, the unwalked ground rendered as pure
+   topography. Amber is the lantern: everything the walker has
+   actually stood next to and made real. Nothing else gets a hue.
+   ═══════════════════════════════════════════════════════════ */
+:root {
+  color-scheme: dark;
+
+  --void:    #04060a;
+  --deep:    #070b12;
+  --panel:   rgba(7, 11, 18, 0.66);
+  --panel-2: rgba(9, 14, 22, 0.86);
+
+  --line-1:  rgba(146, 182, 202, 0.14);
+  --line-2:  rgba(146, 182, 202, 0.26);
+
+  --ink-0:   #eaf2f6;
+  --ink-1:   #b2c2cd;
+  --ink-2:   #78889a;
+  --ink-3:   #4e5b69;
+
+  --cyan:    #79d2e6;
+  --cyan-dim:#3d7f93;
+  --amber:   #f2b75c;
+  --amber-dim: #8a6529;
+  --rust:    #d1704a;
+
+  --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+  --font-ui: ui-sans-serif, -apple-system, "Segoe UI", Inter, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+html { background: var(--void); }
+body {
+  background: var(--void);
+  color: var(--ink-1);
+  font: 13px/1.5 var(--font-ui);
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+</style>
+
+<style>
+/* ══ stage ═══════════════════════════════════════════════════ */
+#stage { position: fixed; inset: 0; }
+#gl { width: 100%; height: 100%; touch-action: none; }
+
+/* A little optical grime over the render: corner falloff and a
+   single faint scanline pass. Keeps the CG edge off the image. */
+#grade {
+  position: fixed; inset: 0; pointer-events: none; z-index: 2;
+  background:
+    radial-gradient(125% 95% at 50% 45%, transparent 42%, rgba(2,4,8,0.55) 100%);
+  mix-blend-mode: multiply;
+}
+
+/* ══ shared overlay furniture ════════════════════════════════ */
+.eyebrow {
+  font: 9.5px/1 var(--font-mono);
+  letter-spacing: 0.22em; text-transform: uppercase;
+  color: var(--ink-3);
+}
+.rule { height: 1px; background: var(--line-1); border: 0; }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+kbd {
+  display: inline-block; min-width: 20px; text-align: center;
+  font: 10px/1.6 var(--font-mono); letter-spacing: 0.04em;
+  padding: 1px 5px; border-radius: 3px;
+  background: rgba(146,182,202,0.07);
+  border: 1px solid var(--line-2);
+  color: var(--ink-1);
+}
+
+.overlay {
+  position: fixed; inset: 0; z-index: 10;
+  display: grid; place-items: center;
+  background: radial-gradient(90% 70% at 50% 50%, rgba(4,6,10,0.72), rgba(4,6,10,0.94));
+  backdrop-filter: blur(3px);
+  opacity: 1; transition: opacity 0.6s var(--ease);
+}
+.overlay.is-out { opacity: 0; pointer-events: none; }
+
+/* ══ loading ═════════════════════════════════════════════════ */
+#loading { background: var(--void); z-index: 30; }
+.load {
+  width: min(420px, 82vw);
+  display: flex; flex-direction: column; gap: 14px;
+}
+.load__title {
+  font: 400 13px/1 var(--font-display);
+  letter-spacing: 0.5em; text-transform: uppercase; color: var(--ink-2);
+  padding-left: 0.5em;
+}
+.load__bar { height: 1px; background: rgba(146,182,202,0.12); position: relative; overflow: hidden; }
+.load__bar i {
+  position: absolute; inset: 0 auto 0 0; width: 0%;
+  background: linear-gradient(90deg, var(--cyan-dim), var(--cyan));
+  transition: width 0.35s var(--ease);
+}
+.load__step {
+  display: flex; justify-content: space-between; gap: 12px;
+  font: 10px/1 var(--font-mono); letter-spacing: 0.13em;
+  text-transform: uppercase; color: var(--ink-3);
+}
+#load-step-name { color: var(--ink-2); }
+
+/* ══ title ═══════════════════════════════════════════════════ */
+#title { z-index: 20; }
+.title {
+  width: min(620px, 88vw);
+  display: flex; flex-direction: column; align-items: center;
+  text-align: center;
+  animation: rise 1.1s var(--ease) both;
+}
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+
+.title__mark {
+  font: 400 clamp(38px, 8.5vw, 76px)/1 var(--font-display);
+  letter-spacing: 0.34em; text-indent: 0.34em;
+  color: var(--ink-0);
+  text-shadow: 0 0 42px rgba(121,210,230,0.22), 0 0 90px rgba(4,6,10,0.9);
+}
+.title__sub {
+  margin-top: 14px;
+  font: 10px/1 var(--font-mono); letter-spacing: 0.3em; text-transform: uppercase;
+  color: var(--cyan);
+}
+.title__rule {
+  width: 74%; margin: 22px 0 20px;
+  height: 1px; border: 0;
+  background: linear-gradient(90deg, transparent, var(--line-2) 22%, var(--line-2) 78%, transparent);
+}
+.title__body {
+  max-width: 46ch;
+  font: 400 14px/1.72 var(--font-display);
+  color: var(--ink-1);
+  text-wrap: pretty;
+}
+.title__body em { color: var(--ink-0); font-style: italic; }
+
+.title__keys {
+  margin-top: 26px;
+  display: grid; grid-template-columns: repeat(2, auto); gap: 7px 30px;
+  justify-content: center;
+  font: 10.5px/1.7 var(--font-ui); color: var(--ink-2);
+}
+.title__keys b { font-weight: 400; color: var(--ink-3); }
+
+.opts { margin-top: 24px; display: flex; align-items: center; gap: 8px; }
+.opts .eyebrow { margin-right: 4px; }
+.seg { display: flex; border: 1px solid var(--line-1); border-radius: 5px; overflow: hidden; }
+.seg button {
+  padding: 5px 11px; font: 10px/1 var(--font-mono);
+  letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-3);
+  border-right: 1px solid var(--line-1);
+}
+.seg button:last-child { border-right: 0; }
+.seg button:hover { color: var(--ink-1); background: rgba(146,182,202,0.05); }
+.seg button.on { color: var(--cyan); background: rgba(121,210,230,0.10); }
+
+.begin {
+  margin-top: 32px; position: relative;
+  padding: 13px 46px;
+  font: 11px/1 var(--font-mono); letter-spacing: 0.34em; text-transform: uppercase;
+  color: var(--ink-0);
+  border: 1px solid var(--line-2); border-radius: 2px;
+  background: rgba(121,210,230,0.05);
+  transition: background 0.25s var(--ease), border-color 0.25s var(--ease), letter-spacing 0.35s var(--ease);
+}
+.begin:hover {
+  background: rgba(121,210,230,0.13); border-color: var(--cyan-dim);
+  letter-spacing: 0.42em;
+}
+.title__foot { margin-top: 20px; font: 9.5px/1.6 var(--font-mono); letter-spacing: 0.1em; color: var(--ink-3); }
+.title__touch {
+  margin-top: 16px; max-width: 34ch;
+  padding: 9px 14px; border: 1px solid var(--line-2); border-radius: 3px;
+  font: 10.5px/1.6 var(--font-mono); letter-spacing: 0.06em;
+  color: var(--amber); background: rgba(242,183,92,0.06);
+}
+
+/* ══ hud ═════════════════════════════════════════════════════ */
+#hud {
+  position: fixed; inset: 0; z-index: 5; pointer-events: none;
+  opacity: 0; transition: opacity 0.9s var(--ease) 0.2s;
+  font-family: var(--font-ui);
+}
+#hud.on { opacity: 1; }
+#hud.dim { opacity: 0.18; }
+
+.hud__tl { position: absolute; top: 18px; left: 20px; }
+.hud__tr { position: absolute; top: 18px; right: 20px; text-align: right; }
+.hud__bl { position: absolute; bottom: 18px; left: 20px; }
+
+.brand { display: flex; align-items: baseline; gap: 9px; }
+.brand__n { font: 12px/1 var(--font-display); letter-spacing: 0.34em; color: var(--ink-0); }
+.brand__d { font: 9px/1 var(--font-mono); letter-spacing: 0.16em; color: var(--ink-3); }
+
+.readout { margin-top: 9px; font: 10.5px/1.7 var(--font-mono); letter-spacing: 0.05em; color: var(--ink-2); }
+.readout b { color: var(--ink-1); font-weight: 400; }
+.readout .k { color: var(--ink-3); letter-spacing: 0.14em; }
+
+.gauge { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.gauge__n {
+  font: 300 30px/0.9 var(--font-mono); letter-spacing: -0.01em;
+  color: var(--ink-0); font-variant-numeric: tabular-nums;
+}
+.gauge__n small { font-size: 13px; color: var(--ink-3); letter-spacing: 0.1em; margin-left: 3px; }
+.gauge__bar { width: 132px; height: 2px; background: rgba(146,182,202,0.13); position: relative; }
+.gauge__bar i { position: absolute; inset: 0 auto 0 0; width: 0%; background: var(--cyan); transition: width 0.4s linear; }
+
+.cairns { margin-top: 15px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.cairns__dots { display: flex; gap: 5px; }
+.cairns__dots i {
+  width: 7px; height: 7px; display: block; border-radius: 50%;
+  border: 1px solid var(--line-2); background: transparent;
+  transition: background 0.5s var(--ease), border-color 0.5s var(--ease), box-shadow 0.5s var(--ease);
+}
+.cairns__dots i.lit {
+  background: var(--amber); border-color: var(--amber);
+  box-shadow: 0 0 9px rgba(242,183,92,0.75);
+}
+
+/* ── chart ────────────────────────────────────────────────── */
+.chart {
+  position: absolute; right: 20px; bottom: 18px;
+  width: 268px;
+  padding: 9px 9px 7px;
+  background: var(--panel); border: 1px solid var(--line-1); border-radius: 4px;
+  backdrop-filter: blur(7px);
+}
+.chart__hd { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; }
+.chart canvas { width: 100%; height: auto; image-rendering: auto; border-radius: 2px; }
+.chart__ft {
+  margin-top: 6px; display: flex; justify-content: space-between;
+  font: 9px/1 var(--font-mono); letter-spacing: 0.12em; color: var(--ink-3);
+}
+
+/* M throws the chart up large. Same canvas, same draw loop — only the
+   box it sits in changes, so there is no second rendering path. */
+.chart.big {
+  right: 50%; bottom: 50%; transform: translate(50%, 50%);
+  width: min(860px, 86vw); padding: 14px 14px 11px;
+  background: var(--panel-2); border-color: var(--line-2);
+  box-shadow: 0 30px 90px rgba(0,0,0,0.6);
+}
+
+.hint { font: 10px/1.9 var(--font-mono); letter-spacing: 0.08em; color: var(--ink-3); transition: opacity 0.8s var(--ease); }
+.hint.fade { opacity: 0; }
+
+/* ── compass ribbon ───────────────────────────────────────── */
+.compass {
+  position: absolute; top: 16px; left: 50%; transform: translateX(-50%);
+  width: min(430px, 46vw); height: 22px; overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 16%, #000 84%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 16%, #000 84%, transparent);
+}
+.compass canvas { width: 100%; height: 22px; }
+.compass__pip {
+  position: absolute; left: 50%; top: 0; width: 1px; height: 8px;
+  background: var(--cyan); transform: translateX(-0.5px);
+}
+
+/* ── toast / log card ─────────────────────────────────────── */
+#toast {
+  position: absolute; left: 50%; bottom: 92px; transform: translateX(-50%) translateY(8px);
+  padding: 7px 16px; border-radius: 2px;
+  background: var(--panel-2); border: 1px solid var(--line-1);
+  font: 10px/1 var(--font-mono); letter-spacing: 0.18em; text-transform: uppercase;
+  color: var(--ink-1); backdrop-filter: blur(6px);
+  opacity: 0; transition: opacity 0.45s var(--ease), transform 0.45s var(--ease);
+}
+#toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+#log-card {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -46%);
+  width: min(510px, 84vw); pointer-events: none;
+  padding: 30px 34px 26px;
+  background: linear-gradient(180deg, rgba(10,15,23,0.93), rgba(6,9,15,0.95));
+  border: 1px solid var(--line-2); border-radius: 3px;
+  box-shadow: 0 26px 70px rgba(0,0,0,0.6), 0 0 60px rgba(242,183,92,0.06) inset;
+  backdrop-filter: blur(10px);
+  opacity: 0; transition: opacity 0.7s var(--ease), transform 0.7s var(--ease);
+}
+#log-card.on { opacity: 1; transform: translate(-50%, -50%); }
+.log__hd { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 16px; }
+.log__no { font: 10px/1 var(--font-mono); letter-spacing: 0.22em; color: var(--amber); text-transform: uppercase; }
+.log__site { font: 9.5px/1 var(--font-mono); letter-spacing: 0.14em; color: var(--ink-3); }
+.log__t { font: 400 17px/1.3 var(--font-display); letter-spacing: 0.02em; color: var(--ink-0); margin-bottom: 12px; }
+.log__b { font: 400 14.5px/1.78 var(--font-display); color: var(--ink-1); text-wrap: pretty; }
+.log__b p + p { margin-top: 0.85em; }
+.log__ft { margin-top: 20px; padding-top: 13px; border-top: 1px solid var(--line-1);
+  font: 9.5px/1 var(--font-mono); letter-spacing: 0.16em; color: var(--ink-3); text-transform: uppercase; }
+
+/* ══ journal ═════════════════════════════════════════════════ */
+#journal { z-index: 14; }
+.jrn { width: min(680px, 90vw); max-height: 84vh; display: flex; flex-direction: column; }
+.jrn__hd { display: flex; justify-content: space-between; align-items: baseline; padding-bottom: 12px; border-bottom: 1px solid var(--line-2); }
+.jrn__t { font: 400 22px/1 var(--font-display); letter-spacing: 0.24em; color: var(--ink-0); }
+.jrn__list { overflow-y: auto; padding: 4px 2px 4px 0; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+.jrn__item { padding: 17px 0; border-bottom: 1px solid var(--line-1); }
+.jrn__item.locked { opacity: 0.34; }
+.jrn__meta { display: flex; gap: 12px; align-items: baseline; margin-bottom: 7px; }
+.jrn__no { font: 9.5px/1 var(--font-mono); letter-spacing: 0.2em; color: var(--amber); }
+.jrn__item.locked .jrn__no { color: var(--ink-3); }
+.jrn__site { font: 9.5px/1 var(--font-mono); letter-spacing: 0.12em; color: var(--ink-3); }
+.jrn__title { font: 400 15px/1.35 var(--font-display); color: var(--ink-0); margin-bottom: 6px; }
+.jrn__body { font: 400 13.5px/1.72 var(--font-display); color: var(--ink-2); }
+.jrn__body p + p { margin-top: 0.7em; }
+.jrn__ft { padding-top: 14px; font: 9.5px/1 var(--font-mono); letter-spacing: 0.16em; color: var(--ink-3); text-transform: uppercase; text-align: center; }
+
+/* ══ ending ══════════════════════════════════════════════════ */
+#ending { z-index: 16; background: radial-gradient(80% 60% at 50% 50%, rgba(4,6,10,0.5), rgba(4,6,10,0.92)); }
+.end { width: min(560px, 88vw); text-align: center; }
+.end__t { font: 400 clamp(26px, 5vw, 40px)/1.15 var(--font-display); letter-spacing: 0.2em; color: var(--ink-0); }
+.end__b { margin-top: 26px; font: 400 15px/1.85 var(--font-display); color: var(--ink-1); }
+.end__b p { max-width: 52ch; margin-inline: auto; text-wrap: balance; }
+.end__b p + p { margin-top: 1em; }
+.end__stats {
+  margin-top: 34px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px;
+  background: var(--line-1); border: 1px solid var(--line-1);
+}
+.end__stat { background: var(--deep); padding: 15px 8px; }
+.end__stat b { display: block; font: 300 24px/1 var(--font-mono); color: var(--cyan); font-variant-numeric: tabular-nums; }
+.end__stat span { display: block; margin-top: 7px; font: 9px/1 var(--font-mono); letter-spacing: 0.16em; text-transform: uppercase; color: var(--ink-3); }
+.end__btns { margin-top: 32px; display: flex; gap: 10px; justify-content: center; }
+
+@media (max-width: 720px) {
+  .chart { width: 178px; }
+  .compass { display: none; }
+  .hud__bl { display: none; }
+}
+</style>
+</head>
+<body>
+
+<div id="stage"><canvas id="gl"></canvas></div>
+<div id="grade"></div>
+
+<!-- ══ hud ══════════════════════════════════════════════════ -->
+<div id="hud">
+  <div class="hud__tl">
+    <div class="brand">
+      <span class="brand__n">PERIPLUS</span>
+      <span class="brand__d" id="hud-desig">MOON KEL-9</span>
+    </div>
+    <div class="readout">
+      <div><span class="k">LAT</span> <b id="r-lat">00.00 N</b> &nbsp;<span class="k">LON</span> <b id="r-lon">000.00 E</b></div>
+      <div><span class="k">ELEV</span> <b id="r-elev">+000.0 m</b> &nbsp;<span class="k">TER</span> <b id="r-biome">—</b></div>
+    </div>
+  </div>
+
+  <div class="compass"><canvas id="compass" width="860" height="44"></canvas><i class="compass__pip"></i></div>
+
+  <div class="hud__tr">
+    <div class="gauge">
+      <div class="eyebrow">Surveyed</div>
+      <div class="gauge__n"><span id="r-pct">0.0</span><small>%</small></div>
+      <div class="gauge__bar"><i id="r-bar"></i></div>
+    </div>
+    <div class="cairns">
+      <div class="eyebrow">Cairns</div>
+      <div class="cairns__dots" id="r-cairns"></div>
+    </div>
+  </div>
+
+  <div class="hud__bl">
+    <div class="hint" id="hint">
+      <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> walk &nbsp; <kbd>⇧</kbd> run &nbsp; <kbd>space</kbd> hop<br>
+      <kbd>J</kbd> journal &nbsp; <kbd>M</kbd> chart &nbsp; <kbd>H</kbd> hide ui &nbsp; <kbd>esc</kbd> release cursor
+    </div>
+  </div>
+
+  <div class="chart" id="chart">
+    <div class="chart__hd">
+      <span class="eyebrow">Chart · equirectangular</span>
+      <span class="eyebrow mono" id="chart-scale">1:∞</span>
+    </div>
+    <canvas id="minimap" width="512" height="256"></canvas>
+    <div class="chart__ft"><span>180°W</span><span>0°</span><span>180°E</span></div>
+  </div>
+
+  <div id="toast"></div>
+
+  <div id="log-card">
+    <div class="log__hd">
+      <span class="log__no" id="log-no">Fragment I</span>
+      <span class="log__site mono" id="log-site">—</span>
+    </div>
+    <div class="log__t" id="log-title">—</div>
+    <div class="log__b" id="log-body"></div>
+    <div class="log__ft">Recovered from cairn · <kbd>J</kbd> to re-read</div>
+  </div>
+</div>
+
+<!-- ══ journal ══════════════════════════════════════════════ -->
+<div class="overlay is-out" id="journal" hidden>
+  <div class="jrn">
+    <div class="jrn__hd">
+      <span class="jrn__t">JOURNAL</span>
+      <span class="eyebrow mono" id="jrn-count">0 / 8 recovered</span>
+    </div>
+    <div class="jrn__list" id="jrn-list"></div>
+    <div class="jrn__ft"><kbd>J</kbd> or <kbd>esc</kbd> to close</div>
+  </div>
+</div>
+
+<!-- ══ ending ═══════════════════════════════════════════════ -->
+<div class="overlay is-out" id="ending" hidden>
+  <div class="end">
+    <div class="end__t">THE PERIPLUS<br>IS COMPLETE</div>
+    <div class="end__b" id="end-body"></div>
+    <div class="end__stats">
+      <div class="end__stat"><b id="end-pct">0%</b><span>Surveyed</span></div>
+      <div class="end__stat"><b id="end-dist">0</b><span>km walked</span></div>
+      <div class="end__stat"><b id="end-time">0:00</b><span>Elapsed</span></div>
+    </div>
+    <div class="end__btns">
+      <button class="begin" id="end-continue">Keep walking</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══ title ════════════════════════════════════════════════ -->
+<div class="overlay" id="title" hidden>
+  <div class="title">
+    <h1 class="title__mark">PERIPLUS</h1>
+    <div class="title__sub">a survey of one small world</div>
+    <hr class="title__rule">
+    <p class="title__body">
+      A <em>periplus</em> is a chart that does not exist until someone sails it —
+      a coast written down in the order it was met. Yours is blank.
+      The ground ahead is only contour lines; it becomes real where you stand next to it.
+      Eight cairns were left here by the walker before you. They stopped surveying.
+      Find out where they went.
+    </p>
+
+    <div class="title__keys">
+      <span><b>WASD</b> &nbsp;walk</span><span><b>MOUSE</b> &nbsp;look</span>
+      <span><b>SHIFT</b> &nbsp;run</span><span><b>SPACE</b> &nbsp;hop</span>
+      <span><b>J</b> &nbsp;journal</span><span><b>M</b> &nbsp;enlarge chart</span>
+    </div>
+
+    <div class="opts">
+      <span class="eyebrow">Detail</span>
+      <div class="seg" id="opt-quality">
+        <button data-q="0">Low</button><button data-q="1" class="on">Medium</button><button data-q="2">High</button>
+      </div>
+      <span class="eyebrow" style="margin-left:14px">Sound</span>
+      <div class="seg" id="opt-audio">
+        <button data-a="1" class="on">On</button><button data-a="0">Off</button>
+      </div>
+    </div>
+
+    <button class="begin" id="btn-begin">Begin the walk</button>
+    <div class="title__foot">The far side of this moon is night. It is worth the trip.</div>
+    <div class="title__touch" id="touch-note" hidden>
+      Built for a keyboard and a mouse. On a touch screen you can watch it, but not walk it.
+    </div>
+  </div>
+</div>
+
+<!-- ══ loading ══════════════════════════════════════════════ -->
+<div class="overlay" id="loading">
+  <div class="load">
+    <div class="load__title">Periplus</div>
+    <div class="load__bar"><i id="load-fill"></i></div>
+    <div class="load__step">
+      <span id="load-step-name">Waking the instrument</span>
+      <span class="mono" id="load-step-pct">00%</span>
+    </div>
+  </div>
+</div>
+
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js", "three/addons/": "./vendor/addons/" } }
+</script>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
